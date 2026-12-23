@@ -2,424 +2,458 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const config = window.PROJECT_CONFIG || {};
-  const data = window.PROJECT_DATA || {};
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const dataSaver = Boolean(navigator.connection && navigator.connection.saveData);
-  let toastTimer;
-  function toast(message) {
-    const element = $("#toast");
-    element.textContent = message;
-    element.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => element.classList.remove("show"), 3200);
-  }
-
-  // Native dialogs preserve keyboard focus and support Escape to dismiss.
-  const resourceDialog = $("#resource-dialog");
-  const mediaDialog = $("#media-dialog");
-  function openDialog(dialog) {
-    dialog.showModal();
-    document.body.style.overflow = "hidden";
-  }
-  function restoreScroll() {
-    if (!resourceDialog.open && !mediaDialog.open) document.body.style.overflow = "";
-  }
-  $$('dialog').forEach(dialog => {
-    $(".dialog-close", dialog).addEventListener("click", () => dialog.close());
-    dialog.addEventListener("close", restoreScroll);
-    dialog.addEventListener("click", event => {
-      if (event.target !== dialog) return;
-      const box = dialog.getBoundingClientRect();
-      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) dialog.close();
-    });
-  });
-  function resourceNotice() {
-    $("#resource-dialog-title").textContent = "Code release coming soon.";
-    $("#resource-dialog-description").textContent = "The source code is planned for a future release. The paper and supplementary video are available now.";
-    openDialog(resourceDialog);
-  }
-  function safeUrl(value) {
-    try { const url = new URL(value); return ["https:", "http:"].includes(url.protocol) ? url.href : ""; } catch { return ""; }
-  }
-  const arxivUrl = safeUrl(config.arxivUrl);
-  const codeUrl = safeUrl(config.codeUrl);
-  function activateResource(id, url) {
-    const button = $(id);
-    if (!url) {
-      if (button.tagName !== "A") button.addEventListener("click", resourceNotice);
-      return;
-    }
-    const anchor = document.createElement("a");
-    anchor.id = button.id;
-    anchor.className = button.className.replace("badge-muted", "");
-    anchor.innerHTML = button.innerHTML;
-    anchor.href = url;
-    anchor.target = "_blank";
-    anchor.rel = "noopener noreferrer";
-    anchor.removeAttribute("aria-haspopup");
-    const status = $("small", anchor);
-    if (status) status.textContent = id === "#code-footer" ? "Browse the source code" : "";
-    button.replaceWith(anchor);
-  }
-  activateResource("#arxiv-resource", arxivUrl);
-  activateResource("#code-resource", codeUrl);
-  activateResource("#code-footer", codeUrl);
-
-  const menuButton = $(".menu-toggle");
-  const nav = $("#main-nav");
-  function closeMenu() { menuButton.setAttribute("aria-expanded", "false"); nav.classList.remove("is-open"); }
-  menuButton.addEventListener("click", () => {
-    const open = menuButton.getAttribute("aria-expanded") !== "true";
-    menuButton.setAttribute("aria-expanded", String(open));
-    nav.classList.toggle("is-open", open);
-  });
-  $$('a[href^="#"]', nav).forEach(link => link.addEventListener("click", closeMenu));
-  document.addEventListener("keydown", event => { if (event.key === "Escape") closeMenu(); });
-  if ("IntersectionObserver" in window) {
-    const navigationObserver = new IntersectionObserver(entries => {
-      entries.forEach(entry => {
-        if (!entry.isIntersecting) return;
-        $$("a", nav).forEach(link => {
-          if (link.hash === `#${entry.target.id}`) link.setAttribute("aria-current", "location");
-          else link.removeAttribute("aria-current");
-        });
-      });
-    }, { rootMargin: "-15% 0px -65% 0px" });
-    ["overview", "method", "results", "resources"].forEach(id => navigationObserver.observe(document.getElementById(id)));
-  }
-
-  // Stream lightweight MP4s for playback; original GIFs remain download links.
-  // Off-screen clips pause without discarding their buffers.
-  const animationStates = new Map();
-  function renderAnimation(state, message = "") {
-    state.status.textContent = message;
-    state.status.hidden = !message;
-    state.stage.setAttribute("aria-busy", String(state.loading));
-    state.frame.classList.toggle("is-paused", !state.playRequested);
-    state.button.textContent = state.failed ? "Retry" : state.loading ? "Cancel loading" : state.playRequested ? "Pause clip" : "Play clip";
-    state.button.setAttribute("aria-label", state.failed ? "Retry clip" : state.loading ? "Cancel clip loading" : state.playRequested ? "Pause clip" : "Play clip");
-    state.button.setAttribute("aria-pressed", String(state.playing));
-  }
-  function clipDetails(video) {
-    return { src: video.dataset.src, gif: video.dataset.gif, poster: video.getAttribute("poster"), label: video.getAttribute("aria-label"), width: video.width, height: video.height };
-  }
-  function replaceClip(state, clip) {
-    const previous = state.video;
-    const video = previous.cloneNode(false);
-    video.removeAttribute("src");
-    video.dataset.src = clip.src;
-    video.dataset.gif = clip.gif;
-    video.poster = clip.poster;
-    video.setAttribute("aria-label", clip.label);
-    video.width = clip.width;
-    video.height = clip.height;
-    video.preload = "none";
-    clearTimeout(state.loadTimer);
-    state.playId++;
-    state.video = video;
-    state.playRequested = state.playing = state.loading = state.failed = false;
-    previous.replaceWith(video);
-    previous.pause();
-    previous.removeAttribute("src");
-    previous.load(); // Cancel the previous clip, including any outstanding range request.
-    bindVideo(state, video);
-    renderAnimation(state);
-  }
-  function failAnimation(state, message) {
-    replaceClip(state, clipDetails(state.video));
-    state.userPaused = state.failed = true;
-    renderAnimation(state, message);
-  }
-  function waitForPlayback(state) {
-    if (state.loadTimer) return;
-    const video = state.video;
-    state.loadTimer = setTimeout(() => {
-      state.loadTimer = null;
-      if (state.video === video && state.playRequested && state.loading) {
-        failAnimation(state, "Loading took too long. Select Retry to try again.");
-      }
-    }, 20000);
-  }
-  function bindVideo(state, video) {
-    video.muted = true;
-    video.playsInline = true;
-    video.loop = true;
-    state.stage.style.aspectRatio = `${video.width} / ${video.height}`;
-    video.addEventListener("playing", () => {
-      if (state.video !== video || !state.playRequested) return;
-      clearTimeout(state.loadTimer);
-      state.loadTimer = null;
-      state.loading = false;
-      state.playing = true;
-      renderAnimation(state);
-    });
-    video.addEventListener("waiting", () => {
-      if (state.video !== video || !state.playRequested) return;
-      state.loading = true;
-      state.playing = false;
-      renderAnimation(state, video.currentTime > 0 ? "Buffering…" : "Loading clip…");
-      waitForPlayback(state);
-    });
-    video.addEventListener("error", () => {
-      if (state.video !== video || !state.playRequested) return;
-      failAnimation(state, "This clip could not load. Select Retry to try again.");
-    });
-  }
-  function setAnimation(state, play) {
-    if (state.playRequested === play) return;
-    if (play && state.failed) replaceClip(state, clipDetails(state.video));
-    const video = state.video;
-    const playId = ++state.playId;
-    state.playRequested = play;
-    state.playing = false;
-    state.loading = play;
-    clearTimeout(state.loadTimer);
-    state.loadTimer = null;
-    if (!play) {
-      video.pause();
-      video.preload = "metadata";
-      renderAnimation(state);
-      return;
-    }
-    renderAnimation(state, "Loading clip…");
-    if (!video.hasAttribute("src")) video.src = video.dataset.src;
-    video.preload = "auto";
-    waitForPlayback(state);
-    // play()/playing starts once a few frames are buffered, not after the file finishes.
-    video.play().catch(error => {
-      if (state.video !== video || state.playId !== playId || !state.playRequested) return;
-      if (error.name === "NotAllowedError") {
-        state.userPaused = true;
-        setAnimation(state, false);
-        renderAnimation(state, "Select Play clip to start.");
-      } else if (error.name !== "AbortError") {
-        failAnimation(state, "This clip could not play. Select Retry to try again.");
-      }
-    });
-  }
-  function createAnimationState(frame, button) {
-    const video = $("video", frame);
-    const stage = document.createElement("div");
-    stage.className = "animation-stage";
-    video.before(stage);
-    stage.append(video);
-    const status = document.createElement("span");
-    status.className = "animation-status";
-    status.setAttribute("role", "status");
-    status.hidden = true;
-    stage.append(status);
-    const state = { frame, video, button, stage, status, playing: false, playRequested: false, loading: false, failed: false, playId: 0, loadTimer: null, visible: false, userPaused: false };
-    bindVideo(state, video);
-    renderAnimation(state);
-    button.addEventListener("click", () => {
-      state.userPaused = state.playRequested;
-      setAnimation(state, !state.playRequested);
-    });
-    return state;
-  }
-  function canAutoplay(state) { return state.visible && !state.userPaused && !reducedMotion.matches && !dataSaver && !mediaDialog.open && !document.hidden; }
-  const dialogState = createAnimationState($("#dialog-animation-frame"), $("#dialog-animation-toggle"));
-  $$('[data-animation]').forEach(frame => {
-    const state = createAnimationState(frame, $("[data-toggle-animation]", frame));
-    animationStates.set(frame, state);
-    $("[data-expand]", frame).addEventListener("click", event => {
-      const play = state.playRequested;
-      const position = state.video.currentTime;
-      const clip = clipDetails(state.video);
-      $("#media-dialog-title").textContent = event.currentTarget.dataset.title;
-      $("#dialog-gif-download").href = clip.gif;
-      replaceClip(dialogState, clip);
-      const video = dialogState.video;
-      video.addEventListener("loadedmetadata", () => {
-        if (dialogState.video === video && position > 0 && position < video.duration) video.currentTime = position;
-      }, { once: true });
-      animationStates.forEach(otherState => setAnimation(otherState, false));
-      openDialog(mediaDialog);
-      setAnimation(dialogState, play);
-    });
-  });
-  if ("IntersectionObserver" in window) {
-    const mediaObserver = new IntersectionObserver(entries => entries.forEach(entry => {
-      const state = animationStates.get(entry.target);
-      state.visible = entry.isIntersecting;
-      setAnimation(state, canAutoplay(state));
-    }), { rootMargin: "0px", threshold: 0.01 });
-    animationStates.forEach((_, frame) => mediaObserver.observe(frame));
-  }
-  mediaDialog.addEventListener("close", () => {
-    replaceClip(dialogState, clipDetails(dialogState.video));
-    animationStates.forEach(state => setAnimation(state, canAutoplay(state)));
-  });
-  document.addEventListener("visibilitychange", () => {
-    animationStates.forEach(state => setAnimation(state, canAutoplay(state)));
-    if (document.hidden) {
-      $("#supplementary-video").pause();
-      setAnimation(dialogState, false);
-    }
-  });
-  reducedMotion.addEventListener("change", () => animationStates.forEach(state => setAnimation(state, canAutoplay(state))));
-
-  const demoFrame = $(".demo-animation");
-  const demoData = {
-    routing: { slug: "router-probabilities", type: "GREEN · SUCCESSFUL ROLLOUT", title: "Soft routing through the task.", description: "External and wrist views are synchronized with the five phase probabilities and router entropy. The policy blends phase-anchored action heads as the robot progresses through the task.", alt: "Successful Green rollout with external and wrist views, router probabilities, and entropy.", speed: "Source playback speed" },
-    entropy: { slug: "high-entropy", type: "GREEN · PARTIAL-PUSH EXAMPLE", title: "Earlier-phase support during withdrawal.", description: "In this partial-push example, the router supports the earlier P0 phase during later withdrawal motion. The elevated entropy accompanies nonlocal support, not simply a normal adjacent handoff. Partial-push detection remains incomplete in the study.", alt: "Green partial-push example: nonlocal P0 support and entropy during withdrawal, shown at half speed.", speed: "0.5× playback · source timing preserved" },
-    without: { slug: "without-veto", type: "GREEN · ILLUSTRATIVE COUNTERFACTUAL REPLAY", title: "When a benign handoff becomes a query.", description: "With the transition veto disabled, this successful Green rollout receives illustrative proposals at nominal handoff-local entropy peaks. These replay markers explain the mechanism; they are separate from the active no-veto collection and retraining experiment.", alt: "Illustrative counterfactual replay of a successful Green rollout without the adjacent-transition veto.", speed: "Illustrative replay · source timing preserved" },
-    complete: { slug: "complete-rule", type: "RED · COLLISION TRACE / CAUSAL REPLAY", title: "A proposal before collision onset.", description: "The complete acquisition rule replays a Red collision trace and proposes correction before the observed collision onset. The synchronized views show causal entropy, veto eligibility, and proposal timing. This replay does not demonstrate physical recovery.", alt: "Complete-rule causal replay on a Red collision trace, with a correction proposal before collision onset.", speed: "1.5× playback · source timing preserved" },
-    causal: { slug: "causal-entropy", type: "RED · NO-CONTACT EXAMPLE", title: "Persistent ambiguity, seen causally.", description: "A close-up of a Red no-contact failure shows persistent P1/P2 ambiguity, causal filtered entropy, and the query and veto states. The gate uses only information available up to the current step.", alt: "Red no-contact example showing causal entropy, persistent P1/P2 ambiguity, and query and veto state, at half speed.", speed: "0.5× playback · source timing preserved" },
-    retry: { slug: "red-second-push", type: "RED · TWO SECOND-PUSH ROLLOUTS", title: "Returning for a second push.", description: "The first push does not move the red cube far enough. In these two inference rollouts, the robot returns for a second push. Each row shows one rollout, with synchronized external and wrist views.", alt: "Two Red task rollouts returning for a second push, arranged in a two-by-two grid with one rollout per row, external views on the left and wrist views on the right.", speed: "1× playback · synchronized camera views", width: 1100, height: 700 }
+  const el = (tag, props = {}, ...children) => {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
   };
-  function selectDemo(name, focus = false) {
-    const selected = demoData[name];
-    if (!selected) return;
-    $$("[data-demo]").forEach(button => {
-      const active = button.dataset.demo === name;
-      button.setAttribute("aria-selected", String(active));
-      button.tabIndex = active ? 0 : -1;
-      $("[data-demo-action]", button).textContent = active ? "Selected" : "View clip";
-      $("[data-demo-indicator]", button).textContent = active ? "✓" : "→";
-      if (active) {
-        const index = $$("[data-demo]").indexOf(button) + 1;
-        const label = button.getAttribute("aria-label").replace(/^\d+\s+/, "");
-        $("#demo-selection").textContent = `Selected: ${String(index).padStart(2, "0")} / ${String($$("[data-demo]").length).padStart(2, "0")} · ${label}`;
-      }
-      if (active && focus) { button.focus(); button.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" }); }
-    });
-    $("#demo-panel").setAttribute("aria-labelledby", `tab-${name}`);
-    $("#demo-type").textContent = selected.type;
-    $("#demo-title").textContent = selected.title;
-    $("#demo-description").textContent = selected.description;
-    $("#demo-speed").textContent = selected.speed;
-    const state = animationStates.get(demoFrame);
-    replaceClip(state, {
-      src: `assets/videos/clips/${selected.slug}.mp4`,
-      gif: `assets/gifs/${selected.slug}.gif`,
-      poster: `assets/images/${selected.slug}.webp`,
-      label: selected.alt,
-      width: selected.width || 1100,
-      height: selected.height || 620
-    });
-    state.userPaused = false;
-    // Warm only the explicitly selected clip, even when the player is just below view.
-    state.video.preload = "metadata";
-    state.video.src = state.video.dataset.src;
-    $("[data-expand]", demoFrame).dataset.title = selected.title;
-    $("#demo-download").href = state.video.dataset.gif;
-    setAnimation(state, canAutoplay(state));
+  const svg = (tag, attributes = {}, ...children) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.entries(attributes).forEach(([name, value]) => node.setAttribute(name, value));
+    node.append(...children);
+    return node;
+  };
+  const icon = (id) => svg("svg", { "aria-hidden": "true" }, svg("use", { href: `#i-${id}` }));
+
+  const config = window.PROJECT_CONFIG || {};
+  const results = (window.PROJECT_DATA || {}).results || [];
+  const traces = window.PROJECT_TRACES || {};
+  const phases = ["Approach", "Enter", "Push", "Withdraw", "Return"];
+  const colors = phases.map((_, k) => `var(--p${k})`);
+  const compact = window.matchMedia("(max-width: 760px)");
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const startsStill = () => reducedMotion.matches || Boolean(navigator.connection && navigator.connection.saveData);
+
+  /* Links from site-config.js ---------------------------------------------- */
+  if (config.arxivUrl) $("[data-link=arxiv]").href = config.arxivUrl;
+  if (config.codeUrl) {
+    const soon = $("[data-link=code]");
+    const link = el("a", { className: "btn", href: config.codeUrl, target: "_blank", rel: "noopener noreferrer" }, $("svg", soon), "Code");
+    soon.replaceWith(link);
   }
-  const tabs = $$("[data-demo]");
-  tabs.forEach((button, index) => {
-    button.addEventListener("click", () => {
-      selectDemo(button.dataset.demo);
-      if (window.matchMedia("(max-width: 600px)").matches) {
-        $("#demo-panel").scrollIntoView({ block: "start", behavior: reducedMotion.matches ? "instant" : "smooth" });
-      }
-    });
-    button.addEventListener("keydown", event => {
-      let next;
-      if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
-      if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
-      if (event.key === "Home") next = 0;
-      if (event.key === "End") next = tabs.length - 1;
-      if (next !== undefined) { event.preventDefault(); selectDemo(tabs[next].dataset.demo, true); }
-    });
-  });
 
-  $$("[data-entropy]").forEach(button => button.addEventListener("click", () => {
-    const adjacent = button.dataset.entropy === "adjacent";
-    $$("[data-entropy]").forEach(item => {
-      const active = item === button;
-      item.setAttribute("aria-pressed", String(active));
-      $("[data-entropy-action]", item).textContent = active ? "Selected" : "Compare";
-      $("[data-entropy-indicator]", item).textContent = active ? "✓" : "→";
-    });
-    const bars = $$("#probability-bars i");
-    bars[1].style.setProperty("--bar-height", adjacent ? "95%" : "3.333%");
-    bars[4].style.setProperty("--bar-height", adjacent ? "3.333%" : "95%");
-    $("#entropy-title").textContent = adjacent ? "An adjacent handoff." : "Support for a distant phase.";
-    $("#entropy-description").textContent = adjacent
-      ? "Support is shared by P0 and its legal successor, P1. A locally compatible transition is allowed to settle within a bounded window."
-      : "The same entropy now comes from P0 and nonadjacent P4. This support is incompatible with the legal next phase; persistent ambiguity can request correction.";
-    const decision = $("#entropy-decision");
-    decision.innerHTML = adjacent ? '<span aria-hidden="true">↗</span> Continue while the handoff settles' : '<span aria-hidden="true">↗</span> Query if the ambiguity persists';
-    decision.classList.toggle("nonlocal", !adjacent);
-    $(".entropy-plot").setAttribute("aria-label", adjacent
-      ? "Illustrative distribution: P0 and P1 each have probability 0.475; P2, P3 and P4 each have probability about 0.0167. Normalized entropy is 0.57."
-      : "Illustrative distribution: P0 and P4 each have probability 0.475; P1, P2 and P3 each have probability about 0.0167. Normalized entropy remains 0.57.");
-  }));
+  /* Clips: play while on screen, stop when the visitor says so -------------- */
+  const icons = {
+    pause: { d: "M7 5.5h3.6v13H7zM13.4 5.5H17v13h-3.6z" },
+    play: { d: "M8.5 5.2v13.6L19.5 12z" },
+    expand: { d: "M14.5 4.5h5v5M19 5l-5.500 5.500M9.500 19.500h-5v-5M5 19l5.500-5.500", class: "icon-line" }
+  };
+  const clips = [];
+  let playerOpen = false;
 
-  const results = data.results || [];
-  const chartOrder = [7, 5, 6, 2, 4, 3, 1, 0];
-  function renderResults(taskIndex) {
-    const chart = $("#results-chart");
-    chart.setAttribute("aria-label", `Task success by method, ${taskIndex === 0 ? "Green" : "Red"} task`);
-    chart.replaceChildren();
-    chartOrder.forEach(index => {
-      const item = results[index];
-      if (!item) return;
-      const row = document.createElement("div");
-      row.className = "chart-row" + (index === 7 ? " is-ours" : "");
-      const value = item.success_percent[taskIndex];
-      const ci = item.success_CI[taskIndex];
-      const label = document.createElement("div");
-      label.className = "chart-label";
-      label.textContent = item.method;
-      if (index === 7) { const tag = document.createElement("small"); tag.textContent = "OURS"; label.append(tag); }
-      const track = document.createElement("div");
-      track.className = "chart-track";
-      track.setAttribute("aria-hidden", "true");
-      const bar = document.createElement("div");
-      bar.className = "chart-bar";
-      bar.style.setProperty("--value", `${value}%`);
-      if (taskIndex === 1 && index !== 7) bar.style.backgroundColor = "#b18d7d";
-      const whisker = document.createElement("span");
-      whisker.className = "ci-line";
-      whisker.style.setProperty("--ci-left", `${ci[0]}%`);
-      whisker.style.setProperty("--ci-width", `${ci[1] - ci[0]}%`);
-      track.append(bar, whisker);
-      const number = document.createElement("div");
-      number.className = "chart-value";
-      number.textContent = `${value}%`;
-      const range = document.createElement("small");
-      range.textContent = `${ci[0].toFixed(1)}–${ci[1].toFixed(1)}`;
-      range.setAttribute("aria-label", `95 percent confidence interval ${ci[0]} to ${ci[1]} percent`);
-      number.append(range);
-      row.append(label, track, number);
-      chart.append(row);
-    });
-    const axis = document.createElement("div");
-    axis.className = "chart-axis";
-    axis.setAttribute("aria-hidden", "true");
-    axis.innerHTML = "<span></span><div><span>0</span><span>25</span><span>50</span><span>75</span><span>100%</span></div><span></span>";
-    chart.append(axis);
+  function control(name, label, action) {
+    const path = svg("path", icons[name]);
+    const button = el("button", { type: "button", onclick: action }, svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, path));
+    button.setAttribute("aria-label", label);
+    button.change = (next, text) => { path.setAttribute("d", icons[next].d); button.setAttribute("aria-label", text); };
+    return button;
   }
-  $$("[data-task]").forEach(button => button.addEventListener("click", () => {
-    $$("[data-task]").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
-    renderResults(Number(button.dataset.task));
-  }));
-  renderResults(0);
-  const tableBody = $("#results-table tbody");
-  results.forEach(item => {
-    const row = document.createElement("tr");
-    const method = document.createElement("th"); method.scope = "row"; method.textContent = item.method;
-    const success = document.createElement("td"); success.textContent = item.success_percent.join(" / ");
-    const confidence = document.createElement("small"); confidence.textContent = item.success_CI.map(ci => `[${ci.map(x => x.toFixed(1)).join(", ")}]`).join(" / "); success.append(confidence);
-    row.append(method, success);
-    [item.sequence_percent, item.collision_percent, item.human_seconds].forEach(values => { const cell = document.createElement("td"); cell.textContent = values.join(" / "); row.append(cell); });
-    tableBody.append(row);
-  });
-  if (data.abstract) $("#abstract-text").textContent = data.abstract;
+  function load(video) {
+    if (!video.src && video.dataset.src) { video.preload = "auto"; video.src = video.dataset.src; }
+  }
+  function sync(clip) {
+    if (clip.visible && !clip.stopped && !clip.held && !playerOpen) {
+      load(clip.video);
+      clip.video.play().catch((error) => { if (error.name === "NotAllowedError") { clip.stopped = true; clip.paintButton(); } });
+    } else clip.video.pause();
+  }
+  const watchClips = new IntersectionObserver((entries) => entries.forEach((entry) => {
+    const clip = clips.find((item) => item.screen === entry.target);
+    clip.visible = entry.isIntersecting;
+    sync(clip);
+  }), { rootMargin: "80px 0px" });
 
-  // The displayed citation and static .bib download match the official arXiv export.
-  const bibtex = $("#bibtex").textContent.trim();
-  $("#copy-bib").addEventListener("click", async () => {
-    let copied = false;
-    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(bibtex); copied = true; } } catch { /* Use the local-file fallback below. */ }
-    if (!copied) {
-      const textarea = document.createElement("textarea"); textarea.value = bibtex; textarea.style.cssText = "position:fixed;left:-9999px;top:0"; document.body.append(textarea); textarea.select();
-      try { copied = document.execCommand("copy"); } catch { copied = false; }
-      textarea.remove();
+  function addClip(host) {
+    const screen = $(".screen", host);
+    const video = $("video", screen);
+    const clip = { screen, video, visible: false, held: false, stopped: startsStill() };
+
+    const toggle = control("pause", "Pause", () => { clip.stopped = !clip.stopped; clip.paintButton(); sync(clip); });
+    clip.paintButton = () => {
+      toggle.change(clip.stopped ? "play" : "pause", clip.stopped ? "Play" : "Pause");
+      screen.classList.toggle("is-stopped", clip.stopped);
+    };
+    const expand = control("expand", "Open the full clip", () => openPlayer(host.dataset.clip));
+    screen.append(el("div", { className: "controls" }, toggle, expand));
+    clip.paintButton();
+
+    // On small screens the wrist view moves into a corner of the external view.
+    const inset = el("canvas", { className: "inset", width: 447, height: 375 });
+    inset.setAttribute("aria-hidden", "true");
+    const pen = inset.getContext("2d");
+    const copy = (source) => pen.drawImage(source, 716, 0, 596, 500, 0, 0, 447, 375);
+    const still = new Image();
+    still.onload = () => { if (video.readyState < 2) copy(still); };
+    still.src = video.poster;
+    clip.drawInset = () => { if (compact.matches && video.readyState > 1) copy(video); };
+    const follow = () => {
+      clip.drawInset();
+      if (video.paused) return;
+      if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(follow);
+      else requestAnimationFrame(follow);
+    };
+    video.addEventListener("play", follow);
+    video.addEventListener("seeked", clip.drawInset);
+    screen.append(inset);
+
+    clips.push(clip);
+    watchClips.observe(screen);
+    return clip;
+  }
+
+  /* Shapes shared by the live stages and the method sketches ---------------- */
+  // Stacked weights: each phase is painted over the one before it, down to the
+  // bottom edge, so no hairline shows between neighbours.
+  function ribbon(steps) {
+    const n = steps.length;
+    const edges = steps.map((weights) => {
+      const sum = weights.reduce((a, b) => a + b, 0);
+      let height = 0;
+      return weights.map((weight) => { const edge = height; height += weight / sum; return edge * 100; });
+    });
+    const shapes = phases.map((_, k) => {
+      const points = edges.map((edge, i) => `${i + 0.5} ${edge[k].toFixed(2)}`);
+      return svg("path", { d: `M0 ${edges[0][k].toFixed(2)}L${points.join("L")}L${n} ${edges[n - 1][k].toFixed(2)}V100H0z`, style: `fill:${colors[k]}` });
+    });
+    return svg("svg", { viewBox: `0 0 ${n} 100`, preserveAspectRatio: "none", "aria-hidden": "true" }, ...shapes);
+  }
+  const leader = (weights) => weights.indexOf(Math.max(...weights));
+
+  /* Live stage: one rollout, its router signal, one shared time axis --------- */
+  const ENTROPY_TOP = 900;
+
+  function weightLane(trace) {
+    const steps = trace.entropy.map((_, i) => trace.weights.map((series) => series[i]));
+    const n = steps.length;
+    const lane = el("div", { className: "lane lane-band lane-weights" }, el("div", { className: "future" }, ribbon(steps)), el("div", { className: "past" }, ribbon(steps)));
+    phases.forEach((name, k) => {
+      const held = steps.flatMap((weights, i) => leader(weights) === k ? [i] : []);
+      const label = el("span", { className: "phase", textContent: name });
+      label.style.left = `${(held[0] + held[held.length - 1] + 1) / 2 / n * 100}%`;
+      lane.append(label);
+    });
+    return { lane, title: "Router", read: (i) => { const k = leader(steps[i]); return `${phases[k]} ${Math.round(steps[i][k] / 10)}%`; } };
+  }
+
+  function gateLane(trace) {
+    const n = trace.entropy.length;
+    const [from, to] = trace.handoff;
+    const parts = [[0, from, "go", "Continue"], [from, to, "settle", ""], [to, trace.request, "go", ""], [trace.request, n, "ask", "Ask for help"]];
+    const draw = (name) => el("div", { className: name }, ...parts.map(([start, end, kind, text]) => {
+      const part = el("span", { className: `decision is-${kind}` }, ...(kind === "ask" ? [icon("person")] : []), text);
+      part.style.left = `${start / n * 100}%`;
+      part.style.width = `${(end - start) / n * 100}%`;
+      return part;
+    }));
+    const read = (i) => i >= trace.request ? "Ask for help" : i >= from && i < to ? "Let it settle" : "Continue";
+    return { lane: el("div", { className: "lane lane-band" }, draw("future"), draw("past")), title: "Gate", read };
+  }
+
+  function entropyLane(trace) {
+    const n = trace.entropy.length;
+    const y = (value) => (100 - value / ENTROPY_TOP * 100).toFixed(2);
+    const line = trace.entropy.map((value, i) => `${i + 0.5} ${y(value)}`).join("L");
+    const limit = y(trace.threshold);
+    const area = `M0.5 ${limit}L${line}L${n - 0.5} ${limit}z`;
+    const draw = (name) => {
+      const id = `over-${trace.threshold}-${name}`;
+      const cut = svg("clipPath", { id }, svg("rect", { x: 0, y: 0, width: trace.request || n, height: limit }));
+      const root = svg("svg", { viewBox: `0 0 ${n} 100`, preserveAspectRatio: "none", "aria-hidden": "true" }, cut, svg("path", { d: area, class: "excess", "clip-path": `url(#${id})` }));
+      if (trace.request) {
+        const late = svg("clipPath", { id: `${id}-ask` }, svg("rect", { x: trace.request, y: 0, width: n - trace.request, height: limit }));
+        root.append(late, svg("path", { d: area, class: "excess is-ask", "clip-path": `url(#${id}-ask)` }));
+      }
+      root.append(svg("path", { d: `M${line}`, class: "trace" }));
+      return el("div", { className: name }, root);
+    };
+    const threshold = el("div", { className: "limit" }, el("span", { textContent: `Threshold ${(trace.threshold / 1000).toFixed(2)}` }));
+    threshold.style.top = `${limit}%`;
+    const lane = el("div", { className: "lane lane-line" }, threshold, draw("future"), draw("past"), el("i", { className: "dot" }));
+    if (trace.handoff) {
+      const note = el("span", { className: "mark-text", textContent: "Handoff" });
+      const peak = Math.max(...trace.entropy.slice(...trace.handoff));
+      note.style.cssText = `left:${(trace.handoff[0] + trace.handoff[1]) / 2 / n * 100}%;bottom:calc(${peak / ENTROPY_TOP * 100}% + 8px);transform:translateX(-50%)`;
+      lane.append(note);
     }
-    toast(copied ? "BibTeX copied to clipboard." : "Copy is unavailable here. Download the .bib file instead.");
+    return { lane, title: trace.handoff ? "Entropy, averaged" : "Entropy", read: (i) => (trace.entropy[i] / 1000).toFixed(2) };
+  }
+
+  function addStage(figure) {
+    const trace = traces[figure.dataset.trace];
+    const clip = addClip(figure);
+    if (!trace) return;
+    const { video, screen } = clip;
+    const plot = $(".plot", figure);
+    const n = trace.entropy.length;
+    const length = n * trace.step;
+
+    const lanes = [trace.weights ? weightLane(trace) : gateLane(trace), entropyLane(trace)];
+    const outputs = lanes.map(({ lane, title }) => {
+      const value = el("b");
+      const name = el("div", { className: "readout" }, el("span", { textContent: title }), value);
+      name.setAttribute("aria-hidden", "true");
+      plot.append(name, lane);
+      return value;
+    });
+    const ticks = el("div", { className: "ticks" });
+    for (let second = 0; second < length; second += 5) {
+      const tick = el("span", { textContent: `${second} s` });
+      tick.style.left = `${second / length * 100}%`;
+      ticks.append(tick);
+    }
+    const range = el("input", { type: "range", min: 0, max: n - 1, step: 1, value: 0 });
+    range.setAttribute("aria-label", "Move through the rollout");
+    plot.append(ticks, el("div", { className: "scrub" }, range));
+    if (trace.request) screen.append(el("span", { className: "chip" }, icon("person"), "Asks for help"));
+
+    let still = Number(figure.dataset.still) || 0;      // the moment on the poster, until the video moves
+    ["play", "seeking"].forEach((type) => video.addEventListener(type, () => { still = null; }, { once: true }));
+    let goal = null;      // where the visitor is dragging to
+    let step = -1;
+    let frame = 0;
+    const paint = () => {
+      const time = Math.min(length, goal ?? still ?? video.currentTime);
+      const at = time / trace.step;
+      const i = Math.min(n - 1, Math.floor(at + 0.001));
+      const left = Math.min(n - 1, Math.max(0, at - 0.5));
+      const a = Math.floor(left);
+      const entropy = trace.entropy[a] + (trace.entropy[Math.min(n - 1, a + 1)] - trace.entropy[a]) * (left - a);
+      figure.style.setProperty("--p", (time / length).toFixed(5));
+      figure.style.setProperty("--h", (entropy / ENTROPY_TOP).toFixed(4));
+      if (i === step) return;
+      step = i;
+      lanes.forEach(({ read }, k) => { outputs[k].textContent = read(i); });
+      if (goal === null) range.value = i;
+      if (trace.request) figure.classList.toggle("is-asking", i >= trace.request);
+    };
+    const run = () => { paint(); frame = video.paused ? 0 : requestAnimationFrame(run); };
+    video.addEventListener("play", () => { cancelAnimationFrame(frame); run(); });
+    ["pause", "loadeddata"].forEach((type) => video.addEventListener(type, paint));
+
+    // Seek once per finished seek, so dragging never piles up requests.
+    const chase = () => { if (goal !== null && !video.seeking && Math.abs(video.currentTime - goal) > 0.02) video.currentTime = goal; };
+    video.addEventListener("seeked", () => { chase(); paint(); });
+    video.addEventListener("loadedmetadata", chase);
+    const describe = () => range.setAttribute("aria-valuetext", `${(range.value * trace.step).toFixed(1)} seconds, ${lanes[0].read(+range.value)}, entropy ${lanes[1].read(+range.value)}`);
+    const move = () => { goal = (+range.value + 0.5) * trace.step; load(video); describe(); paint(); if (video.readyState) chase(); };
+    const release = () => { goal = null; clip.held = false; sync(clip); };
+    range.addEventListener("pointerdown", () => { clip.held = true; sync(clip); });
+    range.addEventListener("input", move);
+    range.addEventListener("change", () => { if (video.seeking || !video.readyState) video.addEventListener("seeked", release, { once: true }); else release(); });
+    range.addEventListener("pointercancel", release);
+    range.addEventListener("pointerup", () => { if (goal === null) release(); });
+    range.addEventListener("keydown", (event) => {
+      const jump = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -20, PageUp: 20 }[event.key];
+      if (!jump) return;
+      event.preventDefault();
+      range.value = +range.value + jump;
+      range.dispatchEvent(new Event("input"));
+      range.dispatchEvent(new Event("change"));
+    });
+    range.addEventListener("focus", describe);
+    video.addEventListener("pause", describe);
+    paint();
+    describe();
+  }
+
+  $$(".stage").forEach(addStage);
+  $$(".clip").forEach((card) => addClip(card).video.addEventListener("click", () => openPlayer(card.dataset.clip)));
+
+  /* Method sketches --------------------------------------------------------- */
+  const rise = (t, at, width = 0.016) => 1 / (1 + Math.exp((at - t) / width));
+  const wave = (t, amount) => amount * Math.sin(t * 34) * Math.sin(t * 13 + 1);
+  const share = (parts) => phases.map((_, k) => 0.025 + (parts[k] || 0));
+  const sketches = {
+    stays: { ask: 0.52, at: (t) => { const s = rise(t, 0.4) * (0.5 + wave(t, 0.05)); return share({ 0: 1 - s, 4: s }); } },
+    stalls: { ask: 0.69, wait: [0.31, 0.69], at: (t) => { const s = rise(t, 0.31, 0.02) * (0.46 + wave(t, 0.05)); return share({ 1: 1 - s, 2: s }); } },
+    back: { ask: 0.77, at: (t) => { const a = rise(t, 0.2), b = rise(t, 0.46), c = rise(t, 0.71); return share({ 0: 1 - a, 1: a * (1 - b) + c * 0.85, 2: b * (1 - c * 0.85) }); } }
+  };
+  $$(".sketch").forEach((box) => {
+    const { ask, wait, at } = sketches[box.dataset.sketch];
+    const steps = Array.from({ length: 160 }, (_, i) => at((i + 0.5) / 160));
+    const band = (name) => el("div", { className: name }, ribbon(steps));
+    const before = band("before");
+    before.style.clipPath = `inset(0 ${100 - ask * 100}% 0 0)`;
+    const pin = el("i", { className: "pin" }, icon("person"));
+    pin.style.left = `${ask * 100}%`;
+    box.setAttribute("aria-hidden", "true");
+    box.append(el("div", { className: "sketch-band" }, band("after"), before), pin);
+    if (wait) {
+      const span = el("div", { className: "span" }, el("i", { textContent: "1.5 s" }));
+      span.style.left = `${wait[0] * 100}%`;
+      span.style.right = `calc(${100 - wait[1] * 100}% + 1px)`;
+      box.append(span);
+    }
   });
+
+  /* Results: chart and table ------------------------------------------------ */
+  const labels = {
+    "BC-only": "Behavior cloning only",
+    "ExtraDemo-BC": "Extra demonstrations",
+    "Human-trigger DAgger": "Human-trigger DAgger",
+    "Phase-matched Random": "Phase-matched random",
+    "Phase-unaware filtered-H": "Entropy alone, phase-unaware",
+    "ACT-Temporal-Disagreement": "ACT temporal disagreement",
+    "Ensemble-Disagreement": "Ensemble disagreement"
+  };
+  const isOurs = (row) => row.method === "MoE-DAgger";
+  const mean = (row) => (row.success_percent[0] + row.success_percent[1]) / 2;
+  const across = (value) => (value - 30) / 70 * 100;          // the axis runs from 30% to 100%
+  const chart = $("#chart");
+  const tip = el("div", { className: "tip" });
+  tip.setAttribute("aria-hidden", "true");
+  document.body.append(tip);
+
+  [...results].sort((a, b) => mean(b) - mean(a)).forEach((row) => {
+    const name = el("th", { scope: "row", textContent: labels[row.method] || row.method });
+    const line = el("tr", { className: isOurs(row) ? "is-ours" : "" }, name);
+    ["Green", "Red"].forEach((task, k) => {
+      const [low, high] = row.success_CI[k];
+      const value = row.success_percent[k];
+      const ci = el("i", { className: "ci" });
+      ci.style.left = `${across(low)}%`;
+      ci.style.width = `${across(high) - across(low)}%`;
+      const point = el("i", { className: "pt" });
+      point.style.left = `${across(value)}%`;
+      const cube = icon("cube");
+      cube.setAttribute("class", `cube is-${task.toLowerCase()}`);
+      const cell = el("div", { className: "cell" }, cube, el("span", { className: "axis" }, ci, point), el("b", { textContent: `${value}%` }));
+      cell.addEventListener("pointerenter", () => {
+        const spent = row.human_seconds[k] ? `${row.human_seconds[k]} s of human control` : "No added human control";
+        tip.replaceChildren(el("b", { textContent: `${value}% on ${task}` }), `95% interval ${low} to ${high}%`, el("br"), `${row.collision_percent[k]}% collisions`, el("br"), spent);
+        const target = point.getBoundingClientRect();
+        const box = tip.getBoundingClientRect();
+        const x = Math.min(window.innerWidth - box.width - 12, Math.max(12, target.left + target.width / 2 - box.width / 2));
+        const y = target.top - box.height - 10 < 70 ? target.bottom + 10 : target.top - box.height - 10;
+        tip.style.transform = `translate(${x}px,${y}px)`;
+        tip.classList.add("is-on");
+      });
+      cell.addEventListener("pointerleave", () => tip.classList.remove("is-on"));
+      line.append(el("td", {}, cell));
+    });
+    $("tbody", chart).append(line);
+  });
+  window.addEventListener("scroll", () => tip.classList.remove("is-on"), { passive: true });
+  const scale = () => el("span", { className: "scale" }, ...[40, 60, 80, 100].map((value) => {
+    const mark = el("i", { textContent: value === 100 ? "100%" : value });
+    mark.style.left = `${across(value)}%`;
+    return mark;
+  }));
+  const foot = el("tfoot", {}, el("tr", {}, el("td"), el("td", {}, scale()), el("td", {}, scale())));
+  foot.setAttribute("aria-hidden", "true");
+  chart.append(foot);
+
+  // Same columns and rounding as Table II; ties for the best rate all stay bold.
+  const columns = [
+    { key: "success_percent", digits: 1, best: Math.max },
+    { key: "sequence_percent", digits: 1, best: Math.max },
+    { key: "collision_percent", digits: 1, best: Math.min },
+    { key: "margin_cm", digits: 2 },
+    { key: "human_seconds", digits: 2 }
+  ];
+  results.forEach((row) => {
+    const line = el("tr", { className: isOurs(row) ? "is-ours" : "" }, el("th", { scope: "row", textContent: row.method }));
+    columns.forEach(({ key, digits, best }) => {
+      const cell = el("td");
+      row[key].forEach((value, k) => {
+        const text = value.toFixed(digits).replace("-", "−");
+        const top = best && value === best(...results.map((other) => other[key][k]));
+        if (k) cell.append(" / ");
+        cell.append(top ? el("strong", { textContent: text }) : text);
+      });
+      line.append(cell);
+    });
+    $("#results-table tbody").append(line);
+  });
+
+  /* Supplementary film: a poster and one button until it starts -------------- */
+  const film = $(".film video");
+  const start = el("button", { type: "button", className: "film-play" }, svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", icons.play)), "Play video", el("span", { textContent: "2:41" }));
+  film.controls = false;
+  film.after(start);
+  start.addEventListener("click", () => {
+    start.remove();
+    film.controls = true;
+    film.classList.add("is-on");
+    film.play().catch(() => {});
+    film.focus();
+  });
+
+  /* Player: the source clip with every signal, and its files ----------------- */
+  const player = $("#player");
+  const playerVideo = $("video", player);
+  const media = {
+    routing: { title: "Green rollout with every router signal", text: "Both cameras, the five phase probabilities and the entropy of the same successful rollout.", src: "clips/router-probabilities", mp4: "2.5 MB", gif: "router-probabilities", gifSize: "31.8 MB" },
+    complete: { title: "The full rule on a Red collision", text: "Both cameras, causal entropy, the handoff window and the request. Played at 1.5× speed.", src: "clips/complete-rule", mp4: "2.2 MB", gif: "complete-rule", gifSize: "18.4 MB" },
+    red: { title: "The Red task", text: "One rollout on the upper shelf, in real time.", src: "scenes/red-rollout", ratio: 2.624, mp4: "1.4 MB", gif: "tasks-red", gifSize: "30.9 MB" },
+    retry: { title: "A second push, two rollouts", text: "Each row is one Red rollout. The first push does not move the cube far enough, so the robot returns for another.", src: "clips/red-second-push", ratio: 1.296, mp4: "3.3 MB", gif: "red-second-push", gifSize: "52.4 MB" },
+    causal: { title: "No contact, with the gate’s signals", text: "The router stays split between Enter and Push, and the averaged entropy stays high. Played at half speed.", src: "clips/causal-entropy", mp4: "0.8 MB", gif: "causal-entropy", gifSize: "5.4 MB" },
+    entropy: { title: "A partial push, with every router signal", text: "The cube stops short. During withdrawal the router gives weight to Approach, an earlier phase. Played at half speed.", src: "clips/high-entropy", mp4: "0.8 MB", gif: "high-entropy", gifSize: "11.4 MB" },
+    without: { title: "Without room to settle", text: "A successful Green rollout replayed with the handoff rule switched off. The markers show where the gate would have asked for no reason. This illustrates the mechanism and is separate from the retraining experiment.", src: "clips/without-veto", mp4: "3.0 MB", gif: "without-veto", gifSize: "31.9 MB" }
+  };
+  $$("[data-clip]").forEach((host) => $(".controls button:last-child", host).setAttribute("aria-label", `Open the full clip: ${media[host.dataset.clip].title}`));
+
+  function openPlayer(key) {
+    const item = media[key];
+    const source = `assets/videos/${item.src}.mp4`;
+    $("#player-title").textContent = item.title;
+    $(".player-foot p", player).textContent = item.text;
+    $(".player-files", player).replaceChildren(
+      el("a", { href: source, download: "", textContent: `MP4, ${item.mp4}` }),
+      el("a", { href: `assets/gifs/${item.gif}.gif`, download: "", textContent: `GIF, ${item.gifSize}` })
+    );
+    playerVideo.setAttribute("aria-label", item.title);
+    player.style.setProperty("--ratio", item.ratio || 1.778);
+    playerVideo.src = source;
+    playerOpen = true;
+    clips.forEach(sync);
+    player.showModal();
+    if (!startsStill()) playerVideo.play().catch(() => {});
+  }
+  player.addEventListener("close", () => {
+    playerVideo.pause();
+    playerVideo.removeAttribute("src");
+    playerVideo.load();
+    playerOpen = false;
+    clips.forEach(sync);
+  });
+  player.addEventListener("click", (event) => { if (event.target === player) player.close(); });
+  $(".player-close", player).addEventListener("click", () => player.close());
+  $$("[data-open]").forEach((button) => button.addEventListener("click", () => openPlayer(button.dataset.open)));
+
+  /* Copy BibTeX ------------------------------------------------------------- */
+  const copyButton = $("#copy-bib");
+  copyButton.addEventListener("click", async () => {
+    const code = $("#bibtex");
+    let done = true;
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+    } catch {
+      window.getSelection().selectAllChildren(code);
+      done = document.execCommand("copy");
+    }
+    copyButton.textContent = done ? "Copied" : "Press Ctrl+C";
+    $("#live").textContent = done ? "BibTeX copied" : "BibTeX selected. Press Ctrl+C to copy.";
+    setTimeout(() => { copyButton.textContent = "Copy"; $("#live").textContent = ""; }, 2000);
+  });
+
+  /* Navigation and quiet entrances ------------------------------------------ */
+  const nav = $(".nav");
+  const stick = () => nav.classList.toggle("is-stuck", window.scrollY > 8);
+  window.addEventListener("scroll", stick, { passive: true });
+  stick();
+  const links = new Map($$("nav a", nav).map((link) => [$(link.hash), link]));
+  const watchSections = new IntersectionObserver((entries) => entries.forEach(({ target, isIntersecting }) => {
+    if (isIntersecting) links.get(target).setAttribute("aria-current", "true");
+    else links.get(target).removeAttribute("aria-current");
+  }), { rootMargin: "-45% 0px -54% 0px" });
+  links.forEach((_, section) => watchSections.observe(section));
+
+  const watchEntrances = new IntersectionObserver((entries) => entries.forEach((entry) => {
+    if (!entry.isIntersecting) return;
+    entry.target.classList.add("is-in");
+    watchEntrances.unobserve(entry.target);
+  }), { rootMargin: "0px 0px -8% 0px" });
+  $$(".reveal").forEach((node) => watchEntrances.observe(node));
+  document.documentElement.classList.add("js", "ready");
 })();
